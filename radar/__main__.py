@@ -93,6 +93,12 @@ def cmd_google(args) -> None:
     print("Bağlandı. Bundan sonra her yenilemede gönderdiğin mailler ve takvimin de dikkate alınır.")
 
 
+def cmd_name(args) -> None:
+    if args.name:
+        chats.set_my_name(args.name)
+    print(f"Adın: {chats.my_name() or 'ayarlanmadı (gruplarda sana sorulanlar bulunamaz)'}")
+
+
 def cmd_confirm(_args) -> None:
     count = chats.confirm()
     print(f"Onaylandı. {count} sohbet hariç tutulacak; kalanlar okunabilir.")
@@ -123,6 +129,9 @@ def main() -> int:
     goo.add_argument("--off", action="store_true", help="bağlantıyı kaldır")
     goo.add_argument("--login", action="store_true", help="kayıtlı istemciyle izni yenile")
     goo.set_defaults(run=cmd_google)
+    who = sub.add_parser("name", help="gruplarda sana nasıl hitap edildiğini kaydet")
+    who.add_argument("name", nargs="?", help="adın (boş bırakırsan kayıtlı olanı gösterir)")
+    who.set_defaults(run=cmd_name)
     sub.add_parser("confirm", help="hariç listesini onayla").set_defaults(run=cmd_confirm)
     sub.add_parser("status", help="durumu göster").set_defaults(run=cmd_status)
     args = parser.parse_args()

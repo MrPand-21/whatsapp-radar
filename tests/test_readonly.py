@@ -537,6 +537,15 @@ class OwedTest(ReportFixture):
         self.assertEqual((people["Fresh Fran"]["group"], people["Fresh Fran"]["owed"]), ("closed", ""))   # too early
 
 
+class NameTest(ReportFixture):
+    def test_my_name_is_kept_with_the_other_settings(self):
+        from radar import chats
+        self._exclude_alice()
+        chats.set_my_name(" Deniz ")
+        self.assertEqual(chats.my_name(), "Deniz")
+        self.assertTrue(chats.is_confirmed())          # nothing else in the settings is lost
+
+
 class LabelTest(ReportFixture):
     def test_label_renames_the_chat_and_tells_the_model_it_is_a_bot(self):
         from radar import chats, page, report, store

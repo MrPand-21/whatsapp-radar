@@ -173,3 +173,11 @@ def is_number(name: str) -> bool:
 def my_name() -> str:
     """How I am called in group chats (settings.json "me"), '' if not set."""
     return str(_settings().get("me") or "")
+
+
+def set_my_name(name: str) -> None:
+    settings = _settings()
+    settings["me"] = name.strip()
+    path = settings_path()
+    path.write_text(json.dumps(settings, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    path.chmod(0o600)

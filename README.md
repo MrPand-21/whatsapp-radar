@@ -1,71 +1,145 @@
-# whatsapp-radar
+# WhatsApp Radar
 
-WhatsApp yazışmalarını **salt-okunur** okuyup rapor üreten kişisel araç: cevap bekleyenler,
-uzun süredir yazışılmayan önemli kişiler, Exposure üyeleriyle açık konular.
+A personal, read-only board that shows what you are dropping in WhatsApp:
 
-## Nasıl çalışır
+- **Waiting on you:** chats where someone expects a reply, things you promised and have not done,
+  plans left hanging, and questions asked to you in groups.
+- **I'll get back to it:** items you parked for later.
+- **Owed to you:** things other people said they would do and have not done.
 
-- WhatsApp'a **bağlanmaz**. Mac'teki WhatsApp masaüstü uygulamasının yerel veritabanını
-  (`ChatStorage.sqlite`) geçici bir klasöre kopyalar, kopyayı salt-okunur açar, iş bitince siler.
-- Bağlı cihaz eklenmez, QR okutulmaz, mesaj gönderilemez, okundu/çevrimiçi bilgisi oluşmaz.
-- Veri yalnızca Mac'te WhatsApp açıkken günceldir.
+Each item has a one-line summary, and you can tick it off or park it.
 
-## Gizlilik kuralları
+![The board, with made-up data](assets/demo-screenshot.png)
 
-- Bu depoda **yalnızca kod** bulunur. Mesaj, sohbet adı, rapor ve token depoya girmez
-  (`.gitignore` + `hooks/pre-commit`).
-- Tüm veri depo dışında durur: `~/Library/Application Support/whatsapp-radar/` (yalnızca sahibi okur).
-- **Hariç listesi:** `chats.md` içinde işaretlenen sohbetlerin mesaj metni hiç okunmaz ve hiçbir
-  modele gönderilmez. Liste onaylanmadan hiçbir mesaj metni okunmaz (`load_exclusions`).
-- Analiz modeli: Gemma 4 31B, Amazon Bedrock (Frankfurt) üzerinden.
-  Yalnızca cevap bekleyen ve hariç tutulmayan sohbetlerin son mesajları gönderilir. Anahtar macOS Anahtar
-  Zinciri'nde durur (`whatsapp-radar-bedrock`). `--no-llm` ile hiçbir şey gönderilmez.
+The screenshot uses made-up people and messages.
 
-## Kurulum
+> The board's labels and the model's summaries are in Turkish. The prompts live in
+> `radar/analyze.py` and the page text in `radar/page.py` if you want another language.
 
-Python 3.11+ yeterli, harici bağımlılık yok.
+## How it works
+
+1. A Python script copies the WhatsApp desktop app's local SQLite database to a temporary folder,
+   opens the copy read-only, and deletes it afterwards. It never connects to WhatsApp: no linked
+   device, no QR code, no way to send a message, no read receipts.
+2. Messages of the chats you allow are stored in a private database on your Mac.
+3. Gemma 4 31B on Amazon Bedrock reads the recent messages of each chat that changed and returns
+   JSON: does it need a reply, what was promised, by whom.
+4. Optionally, your sent mail and calendar are checked (read-only) so that things you already
+   handled by email or by booking a meeting are closed automatically.
+5. The board is a local web page served on `127.0.0.1`, behind a random path that only your
+   machine knows.
+
+## What you need
+
+- A Mac with the **WhatsApp desktop app** installed and signed in.
+- **Python 3.11 or newer.** No packages to install.
+- An **Amazon Bedrock API key** with access to `google.gemma-4-31b` in `eu-central-1`.
+  Another model or region: set `BEDROCK_MODEL_ID` and `BEDROCK_REGION`.
+
+## Setup
 
 ```bash
-git config core.hooksPath hooks
+git clone https://github.com/onurrcelik/whatsapp-radar.git
 ```
-
-## Kullanım
 
 ```bash
-python3 -m radar chats     # sohbet listesini oluştur/güncelle (mesaj metni okumaz)
-python3 -m radar pick      # tarayıcıda seçim ekranı: okunmayacak sohbetleri seç ve onayla
-python3 -m radar report    # mesajları güncelle, Gemma'ya sor, panoyu aç (Ctrl+C ile kapanır)
-python3 -m radar open      # panoyu son verilerle aç, WhatsApp'ı yeniden okumadan
-python3 -m radar install   # arka plan servisi: pano hep açık, her gün 09:00'da ve her açılışta yenilenir
-python3 -m radar uninstall # servisi kaldır
-python3 -m radar status    # durum
-python3 -m radar confirm   # hariç listesini onayla
+cd whatsapp-radar
 ```
 
-Testler (sahte veritabanıyla çalışır, gerçek WhatsApp dosyalarına dokunmaz):
+**1. Store your Bedrock key in the macOS Keychain.** The command asks for the key; paste it there,
+so it never lands in a file or in your shell history.
+
+```bash
+security add-generic-password -s whatsapp-radar-bedrock -a "$USER" -w
+```
+
+**2. Choose the chats that must never be read.** The first command lists your chats without reading
+any message. The second opens a page in your browser: tick the private chats and confirm.
+Nothing is read before you confirm.
+
+```bash
+python3 -m radar chats
+```
+
+```bash
+python3 -m radar pick
+```
+
+**3. Tell it your first name,** so it can spot questions addressed to you in groups.
+
+```bash
+python3 -m radar name Deniz
+```
+
+**4. Build the board.** macOS will ask whether Python may access data from other apps; allow it.
+The first run asks the model about every allowed chat with recent activity, so it takes a minute.
+
+```bash
+python3 -m radar report
+```
+
+**5. Optional: keep it running.** Installs a background service: the board is always available,
+refreshes every morning at 09:00 and whenever you open it.
+
+```bash
+python3 -m radar install
+```
+
+After that, `python3 -m radar open` opens the board.
+
+## Gmail and Calendar (optional)
+
+The radar can read the mail you sent and your calendar events to notice things you already handled.
+You create your own Google OAuth client, so no one else is involved:
+
+1. In [Google Cloud Console](https://console.cloud.google.com/), create a project and enable the
+   **Gmail API** and the **Google Calendar API**.
+2. Set up the OAuth consent screen as **External**, leave it in **Testing**, and add your own
+   address as a test user.
+3. Create an OAuth client of type **Desktop app** and download its JSON file.
+4. Connect:
+
+```bash
+python3 -m radar google ~/Downloads/client_secret_XXXX.json
+```
+
+Both permissions are read-only. In Testing mode Google ends the permission about once a week;
+the board then shows a banner with a button to renew it. `python3 -m radar google --off` disconnects.
+
+## Privacy
+
+- **Excluded chats** are never read, stored or sent anywhere.
+- **What leaves your Mac:** the recent messages of the other chats go to Bedrock for analysis, and,
+  if Google is connected, the subject and snippet of matching sent mails. Nothing else.
+  `python3 -m radar report --no-llm` sends nothing at all.
+- **What stays on your Mac:** the message database, your settings and the Google client file live in
+  `~/Library/Application Support/whatsapp-radar/`, readable only by your user. Keys are in the Keychain.
+- **This repository holds code only.** `.gitignore` and `hooks/pre-commit` keep data and keys out;
+  enable the hook with `git config core.hooksPath hooks`.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `python3 -m radar chats` | List chats (reads no message text) |
+| `python3 -m radar pick` | Choose and confirm the chats that are never read |
+| `python3 -m radar name <name>` | Save how you are addressed in groups |
+| `python3 -m radar report` | Read new messages, ask the model, open the board |
+| `python3 -m radar open` | Open the board with the data it has |
+| `python3 -m radar install` / `uninstall` | Add or remove the background service |
+| `python3 -m radar google <client.json>` | Connect Gmail and Calendar, read-only |
+| `python3 -m radar status` | Show the state of the exclusion list |
+
+Tests run against a fake database and never touch your WhatsApp files:
 
 ```bash
 python3 -m unittest discover -s tests
 ```
 
-## Yol haritası
+## Good to know
 
-1. Sohbet listesi ve hariç listesi (tamam)
-2. Mesajları kendi veritabanımıza alma, hariç tutulanlar dışında (tamam)
-3. Raporlar: cevapsızlar ve sessizleşen kişiler (tamam), Gemma ile konu ve cevap gerekip gerekmediği (tamam); gruplar ve verilen sözler (sırada)
-4. Exposure üyelerini etiketleme, her sabah otomatik rapor (`launchd`)
-
-## Panoda neler var
-
-- **Cevap bekleyenler:** son mesajı karşı taraftan gelen ve Gemma'nın cevap gerektirdiğini söylediği sohbetler.
-- **Söz ve plan:** verdiğin ama yerine getirdiğin görülmeyen sözler ve havada kalmış planlar (son yazanın sen olduğu sohbetler dahil).
-- **Gruplar:** yazdığın gruplarda, son mesajından sonra sana yöneltilmiş sorular. Adın `settings.json` içindeki `me` alanından okunur.
-- **Haftalık:** son 12 haftada yazdığın kişi sayısı, yeni kişiler, giden/gelen mesaj ve ortanca cevap süren. Yalnızca sayı ve saat kullanır, Gemma'ya bir şey gitmez.
-- Her satır elle "Hallettim" diye kapatılabilir; o sohbete yeni mesaj gelene kadar kapalı kalır.
-
-## Gmail ve Calendar (isteğe bağlı)
-
-`python3 -m radar google <istemci.json>` ile bağlanır; izinler salt okunurdur (radar mail gönderemez, silemez, takvimi değiştiremez).
-Yalnızca gönderdiğin maillerin alıcısı, konusu ve kısa özeti ile takvim etkinliklerinin başlığı, saati ve katılımcıları okunur.
-Açık bir maddeyle aynı kişiyi anan mail ya da etkinlik varsa Gemma'ya "bu iş halledilmiş mi" diye sorulur; evet derse madde kapanır ve kanıtı gösterilir.
-İstemci dosyası veri klasöründe, kalıcı izin anahtarı Anahtar Zinciri'nde durur. `python3 -m radar google --off` bağlantıyı kaldırır.
+- Data is only as fresh as the WhatsApp desktop app: keep it open so it syncs.
+- The model can be wrong. It may miss something or close a chat too early, so check against
+  WhatsApp now and then.
+- Each restart of the background service makes macOS ask for the data permission again.
+- This is a personal project, shared as is. It is not affiliated with WhatsApp or Meta.
