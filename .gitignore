@@ -1,0 +1,23 @@
+# Mesaj verisi, oturum anahtarı ve rapor bu depoya ASLA girmez.
+# Veri zaten depo dışında durur (~/Library/Application Support/whatsapp-radar);
+# bunlar ikinci bir emniyet katmanı.
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+chats.md
+settings.json
+reports/
+data/
+snap-*/
+local/
+
+__pycache__/
+*.pyc
+.DS_Store
+.venv/

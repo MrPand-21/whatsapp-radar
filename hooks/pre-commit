@@ -1,0 +1,26 @@
+#!/bin/sh
+# Mesaj verisi, kişi kimliği ya da token'ın depoya girmesini engeller.
+# Kurulum: git config core.hooksPath hooks
+
+fail=0
+
+files=$(git diff --cached --name-only --diff-filter=ACMR)
+[ -z "$files" ] && exit 0
+
+# 1) Yasak dosya türleri
+bad_names=$(printf '%s\n' "$files" | grep -E -i '(\.sqlite(-wal|-shm)?|\.sqlite3|\.db(-wal|-shm)?|(^|/)\.env(\..*)?|(^|/)chats\.md|(^|/)settings\.json|(^|/)reports/)$|(^|/)reports/')
+if [ -n "$bad_names" ]; then
+    echo "ENGELLENDI: veri/gizli dosya commit edilemez:"
+    printf '  %s\n' $bad_names
+    fail=1
+fi
+
+# 2) Yasak içerik: WhatsApp kimlikleri (telefon numarası içerir) ve API token'ları
+pattern='[0-9]{8,}@(s\.whatsapp\.net|g\.us|lid)|exp_live_[A-Za-z0-9]|sk-ant-[A-Za-z0-9]'
+bad_content=$(git diff --cached -U0 --diff-filter=ACMR | grep -E '^\+' | grep -v '^+++' | grep -E -c "$pattern")
+if [ "$bad_content" -gt 0 ]; then
+    echo "ENGELLENDI: eklenen satırlarda WhatsApp kimliği ya da API token'ı var ($bad_content satır)."
+    fail=1
+fi
+
+exit $fail
