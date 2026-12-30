@@ -1,0 +1,107 @@
+namespace radar
+
+pub struct Problem { code: str, message: str }
+
+pub fn home() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "/" }
+
+pub fn source_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("WA_RADAR_SOURCE") ?? "${home()}/Library/Group Containers/group.net.whatsapp.WhatsApp.shared"
+}
+
+pub fn data_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("WA_RADAR_DATA") ?? "${home()}/Library/Application Support/whatsapp-radar"
+}
+
+pub fn data_path(name: str) -> str needs { std.sys.Env } { std.path.join(data_dir(), name) }
+
+pub fn ensure_data_dir() needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = data_dir()
+    if !std.sys.Fs.exists(dir)? {
+        std.sys.Fs.make_dir_all(std.path.parent(dir) ?? "/")?
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+    }
+}
+
+priv fn read_or(path: str, fallback: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { fallback.clone() }
+}
+
+pub fn settings_text() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    read_or(data_path("settings.json"), "{}")?
+}
+
+pub fn setting(key: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = settings_text()?
+    let c = std.json.Cursor.new(std.bytes.of_str(text))
+    c.opt_str(key)? ?? ""
+}
+
+/// Rewrites settings.json with one key changed; every other key is kept as it was.
+pub fn put_setting(key: str, value: str) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let bytes = std.bytes.of_str(settings_text()?)
+    let c = std.json.Cursor.new(bytes)
+    let out = "{\n  ${std.json.encode(key)}: ${std.json.encode(value)}"
+    while c.next_field()? is .Some(f) {
+        let name = f.key_str()?
+        if name == key { continue }
+        out.push(",\n  ${std.json.encode(name)}: ${std.bytes.to_str(f.value.raw()?)?}")
+    }
+    out.push("\n}\n")
+    std.sys.Fs.write_atomic(data_path("settings.json"), std.bytes.of_str(out))?
+}
+
+pub struct Label { name: str, bot: bool }
+
+pub fn labels() -> std.SecureMap<str, Label> needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let out: std.SecureMap<str, Label> = std.SecureMap.new()?
+    let bytes = std.bytes.of_str(settings_text()?)
+    let c = std.json.Cursor.new(bytes)
+    let .Some(all) = c.opt_field("labels")? else { return out }
+    while all.next_field()? is .Some(f) {
+        out.insert(f.key_str()?, Label { name: f.value.str_or("name", "")?, bot: f.value.bool_or("bot", false)? })
+    }
+    out
+}
+
+/// Both the never-read list and sending the rest to an AI service were agreed to. A list confirmed in the
+/// Python version, which could run without any model, does not count as the second.
+pub fn is_confirmed() -> bool needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    !setting("exclusions_confirmed_at")?.is_empty() && !setting("claude_agreed_at")?.is_empty()
+}
+
+/// The chat id of a ticked `- [x] name · ... · `jid`` line.
+priv fn ticked(line: str) -> Option<str> {
+    if !(line.starts_with("- [x] ") || line.starts_with("- [X] ")) { return .None }
+    let parts = line.trim_end().split("`")
+    let n = parts.len()
+    if n < 3 || !parts[n - 1].is_empty() || parts[n - 2].is_empty() { return .None }
+    .Some(parts[n - 2].clone())
+}
+
+pub fn marked() -> std.SecureMap<str, bool> needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    let out: std.SecureMap<str, bool> = std.SecureMap.new()?
+    for line in read_or(data_path("chats.md"), "")?.lines() {
+        if ticked(line) is .Some(jid) { out.insert(jid.clone(), true) }
+    }
+    out
+}
+
+/// The only gate to message text: every reader calls this first.
+pub fn load_exclusions() -> std.SecureMap<str, bool> needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError, std.Malformed, std.json.Bad } {
+    if !is_confirmed()? {
+        fail Problem { code: "unconfirmed", message: "The list of chats that are never read is not confirmed yet." }
+    }
+    marked()?
+}
+
+/// What the page calls a chat: a hash, so phone numbers stay out of the page.
+pub fn chat_id(jid: str) -> str {
+    let hash = std.crypto.sha256(std.bytes.of_str(jid))
+    std.enc.hex_str(hash[0..8])
+}
+
+test "only a well-formed ticked line excludes" {
+    assert ticked("- [x] Ann · 3 messages · `1@s.whatsapp.net`") is .Some("1@s.whatsapp.net")
+    assert ticked("- [ ] Ann · `1@s.whatsapp.net`") is .None
+    assert ticked("- [x] Ann") is .None
+}

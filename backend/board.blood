@@ -1,0 +1,391 @@
+namespace radar
+
+const DAY: f64 = 86400.0
+const WAITING_MAX: f64 = 60.0
+const QUIET_AFTER: f64 = 30.0
+const PROMISE_MIN: f64 = 1.0
+const PROMISE_MAX: f64 = 30.0
+const OWED_MIN: f64 = 2.0
+const GROUP_MAX: f64 = 14.0
+const DONE_SHOWN: f64 = 120.0
+const PREVIEW: u64 = 14
+
+@derive(Copy, Eq)
+pub enum Role { Waiting, Mine, Group, Quiet, Extra }
+
+pub struct Chat { jid: str, name: str, kind: str, archived: bool, excluded: bool, unread: i64, messages: i64, mine: i64, last_ts: f64, last_from_me: bool, reacted: str }
+
+/// A chat the board may show, and why. `called` and `reacted` count as having answered.
+pub struct Entry { chat: Chat, role: Role, age: f64, called: bool = false, resolved: bool = false, bot: bool = false }
+
+pub struct Verdict { last_id: i64, state: str, topic: str, todo: str, priority: str, person: str, phone: str, promise: str, plan: str, owed: str, who: str, asked: bool }
+
+@derive(std.Json)
+pub struct Message { ts: i64, me: bool, call: bool, text: str, reaction: str, sender: str }
+
+@derive(std.Json)
+pub struct Tag { kind: str, value: str }
+
+@derive(std.Json)
+pub struct Marks { todo: str = "", promise: str = "", plan: str = "", owed: str = "" }
+
+@derive(std.Json)
+pub struct Person {
+    id: str, group: str, name: str, age: i64, level: u64, tags: Vec<Tag>, topic: str
+    todo: str, promise: str, plan: str, owed: str, marks: Marks
+    excluded: bool, resolved: bool, is_group: bool, messages: i64, preview: Vec<Message>
+}
+
+@derive(std.Json)
+pub struct Board { people: Vec<Person>, weekly: Vec<Week>, excluded: u64, newest_ts: i64, refreshed_at: i64 }
+
+pub fn load_chats(mut db: bsqlite.Database) -> Vec<Chat> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT jid, name, kind, archived, excluded, unread, messages, mine, last_ts, last_from_me, last_my_reaction FROM chats")?
+    let out: Vec<Chat> = []
+    for r in 0..rs.len() {
+        out.push(Chat {
+            jid: cell_s(rs, r, 0), name: cell_s(rs, r, 1), kind: cell_s(rs, r, 2), archived: cell_i(rs, r, 3) != 0,
+            excluded: cell_i(rs, r, 4) != 0, unread: cell_i(rs, r, 5), messages: cell_i(rs, r, 6), mine: cell_i(rs, r, 7),
+            last_ts: cell_f(rs, r, 8), last_from_me: cell_i(rs, r, 9) != 0, reacted: cell_s(rs, r, 10),
+        })
+    }
+    out
+}
+
+pub fn times(mut db: bsqlite.Database, q: str) -> std.SecureMap<str, f64> needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error, std.sys.IoError } {
+    let out: std.SecureMap<str, f64> = std.SecureMap.new()?
+    let rs = db.query(q)?
+    for r in 0..rs.len() { out.insert(cell_s(rs, r, 0), cell_f(rs, r, 1)) }
+    out
+}
+
+/// My last call to each chat that counts as an answer: I called, or we spoke.
+pub fn answered_calls(mut db: bsqlite.Database) -> std.SecureMap<str, f64> needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error, std.sys.IoError } {
+    times(mut db, "SELECT chat_jid, max(ts) FROM calls WHERE from_me = 1 OR connected = 1 GROUP BY chat_jid")?
+}
+
+priv fn role_of(c: Chat, age: f64) -> Option<Role> {
+    if c.archived { return .None }
+    if c.kind == "grup" {
+        if !c.excluded && !c.last_from_me && c.mine > 0 && age < GROUP_MAX * DAY { return .Some(.Group) }
+        return .None
+    }
+    if !c.last_from_me && c.mine > 0 && age <= WAITING_MAX * DAY { return .Some(.Waiting) }
+    if c.last_from_me && !c.excluded && age >= PROMISE_MIN * DAY && age <= PROMISE_MAX * DAY { return .Some(.Mine) }
+    .None
+}
+
+priv fn is_quiet(c: Chat, age: f64) -> bool {
+    !c.archived && c.kind == "birebir" && c.messages >= 30 && c.mine >= 5 && c.messages - c.mine >= 5 && age > QUIET_AFTER * DAY
+}
+
+/// The chats worth looking at. A chat can be both waiting and quiet.
+pub fn entries(mut db: bsqlite.Database, chats: Vec<Chat>, now: f64) -> Vec<Entry> needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { bsqlite.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let calls = answered_calls(mut db)?
+    let done = times(mut db, "SELECT chat_jid, last_ts FROM resolved")?
+    let my_labels = labels()?
+    let out: Vec<Entry> = []
+    let quiet: Vec<Entry> = []
+    for c in chats {
+        let age = now - c.last_ts
+        let bot = match my_labels.get_view(c.jid) {
+            .Some(l) => l.bot
+            .None => false
+        }
+        let resolved = ((done.get_cloned(c.jid) ?? -1.0) - c.last_ts).abs() < 1.0
+        let called = (calls.get_cloned(c.jid) ?? 0.0) > c.last_ts
+        if role_of(c, age) is .Some(role) { out.push(Entry { chat: c.clone(), role, age, called, resolved, bot }) }
+        if is_quiet(c, age) { quiet.push(Entry { chat: c.clone(), role: .Quiet, age }) }
+    }
+    quiet.sort_by { a, b => b.chat.messages.cmp(a.chat.messages) }
+    quiet.truncate(40)
+    out.append_move(move quiet)
+    out
+}
+
+pub fn verdicts(mut db: bsqlite.Database, group: bool) -> std.SecureMap<str, Verdict> needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error, std.sys.IoError } {
+    let out: std.SecureMap<str, Verdict> = std.SecureMap.new()?
+    if group {
+        let rs = db.query("SELECT chat_jid, last_id, asked, who, what, topic FROM group_analysis")?
+        for r in 0..rs.len() {
+            out.insert(cell_s(rs, r, 0), Verdict {
+                last_id: cell_i(rs, r, 1), asked: cell_i(rs, r, 2) != 0, who: cell_s(rs, r, 3), todo: cell_s(rs, r, 4), topic: cell_s(rs, r, 5),
+                state: "", priority: "", person: "", phone: "", promise: "", plan: "", owed: "",
+            })
+        }
+        return out
+    }
+    let rs = db.query("SELECT chat_jid, last_id, state, topic, todo, priority, person, phone, promise, plan, owed FROM analysis")?
+    for r in 0..rs.len() {
+        out.insert(cell_s(rs, r, 0), Verdict {
+            last_id: cell_i(rs, r, 1), state: cell_s(rs, r, 2), topic: cell_s(rs, r, 3), todo: cell_s(rs, r, 4), priority: cell_s(rs, r, 5),
+            person: cell_s(rs, r, 6), phone: cell_s(rs, r, 7), promise: cell_s(rs, r, 8), plan: cell_s(rs, r, 9), owed: cell_s(rs, r, 10),
+            who: "", asked: false,
+        })
+    }
+    out
+}
+
+/// The newest message ids with their text, newest first.
+priv fn last_messages(mut db: bsqlite.Database, jid: str, n: u64) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    let vals: Vec<bsqlite.OwnedVal> = [sql_s(jid)]
+    db.query_params("SELECT id, ts, from_me, type, text, my_reaction, reactions, sender FROM messages WHERE chat_jid = ? ORDER BY ts DESC, id DESC LIMIT $n", vals.view_of())?
+}
+
+priv fn preview(rs: bsqlite.RowSet, group: bool) -> Vec<Message> {
+    let out: Vec<Message> = []
+    for r in 0..rs.len() {
+        let me = cell_i(rs, r, 2) != 0
+        out.push(Message {
+            ts: cell_f(rs, r, 1).to_i64(), me, call: cell_i(rs, r, 3) == CALL_TYPE, text: shorten(cell_s(rs, r, 4), 500),
+            reaction: cell_s(rs, r, if me { 6 } else { 5 }), sender: if group && !me { cell_s(rs, r, 7) } else { "" },
+        })
+    }
+    out.reverse()
+    out
+}
+
+/// The one-to-one chat with that person, or none when unsure: two candidates are never guessed between.
+priv fn find_chat(chats: Vec<Chat>, person: str, phone: str, not_jid: str) -> Option<u64> {
+    let number = digits(phone)
+    let hit: Option<u64> = .None
+    let hits: u64 = 0
+    for i in 0..chats.len() {
+        if chats[i].kind != "birebir" || chats[i].jid == not_jid { continue }
+        if number.len() >= 10 && chats[i].jid.starts_with("$number@") { return .Some(i) }
+        if !person.is_empty() && same_person(person, chats[i].name) {
+            hit = .Some(i)
+            hits += 1
+        }
+    }
+    if hits == 1 { hit } else { .None }
+}
+
+priv struct Mark { jid: str, kind: str, status: str, text: str, last_ts: f64, at: f64 }
+
+priv fn load_marks(mut db: bsqlite.Database) -> Vec<Mark> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT chat_jid, kind, status, text, last_ts, at FROM items ORDER BY at")?
+    let out: Vec<Mark> = []
+    for r in 0..rs.len() {
+        out.push(Mark { jid: cell_s(rs, r, 0), kind: cell_s(rs, r, 1), status: cell_s(rs, r, 2), text: cell_s(rs, r, 3), last_ts: cell_f(rs, r, 4), at: cell_f(rs, r, 5) })
+    }
+    out
+}
+
+/// A mark holds until the chat's next message; "later" holds until it is dealt with.
+priv fn holds(m: Mark, chats: Vec<Chat>) -> Option<u64> {
+    for i in 0..chats.len() {
+        if chats[i].jid == m.jid {
+            if chats[i].excluded { return .None }
+            if m.status != "later" && (chats[i].last_ts - m.last_ts).abs() >= 1.0 { return .None }
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn drop_stale_marks(mut db: bsqlite.Database, chats: Vec<Chat>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for m in load_marks(mut db)? {
+        if holds(m, chats) is .None {
+            let vals: Vec<bsqlite.OwnedVal> = [sql_s(m.jid), sql_s(m.kind)]
+            let _ = db.exec_params("DELETE FROM items WHERE chat_jid = ? AND kind = ?", vals.view_of())?
+        }
+    }
+}
+
+priv fn Marks.of(m: Marks, kind: str) -> str {
+    let s = match kind {
+        "todo" => m.todo.clone()
+        "promise" => m.promise.clone()
+        "plan" => m.plan.clone()
+        _ => m.owed.clone()
+    }
+    if s == "open" { "" } else { s }
+}
+
+priv fn Marks.any_later(m: Marks) -> bool {
+    m.todo == "later" || m.promise == "later" || m.plan == "later" || m.owed == "later"
+}
+
+/// The board's view of one entry before my marks are applied.
+priv struct Draft { entry: Entry, v: Verdict, followed: str = "", marks: Marks = Marks {}, old: Vec<str>, preview: Vec<Message> }
+
+priv fn no_verdict() -> Verdict {
+    Verdict { last_id: -1, state: "", topic: "", todo: "", priority: "", person: "", phone: "", promise: "", plan: "", owed: "", who: "", asked: false }
+}
+
+priv fn draft(mut db: bsqlite.Database, e: Entry, chats: Vec<Chat>, one: std.SecureMap<str, Verdict>, many: std.SecureMap<str, Verdict>, calls: std.SecureMap<str, f64>) -> Option<Draft> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let c = e.chat
+    if c.excluded { return .Some(Draft { entry: e.clone(), v: no_verdict(), old: [], preview: [] }) }
+    let group = e.role == .Group
+    let rs = last_messages(mut db, c.jid, PREVIEW)?
+    let shown = preview(rs, group)
+    let v = no_verdict()
+    if e.role != .Quiet && e.role != .Extra {
+        let known = if group { many.get_cloned(c.jid) } else { one.get_cloned(c.jid) }
+        // Only a verdict on the chat's current last message counts.
+        if known is .Some(k) { if k.last_id == cell_i(rs, 0, 0) { v = k.clone() } }
+    }
+    if group && !v.asked { return .None }
+    if e.age < OWED_MIN * DAY { v.owed = "" }
+    if e.role == .Mine {
+        v.todo = ""
+        v.priority = ""
+        if v.promise.is_empty() && v.plan.is_empty() && v.owed.is_empty() { return .None }
+    }
+    let followed = ""
+    if e.role == .Waiting && v.state != "kapanmis" && !(v.person.is_empty() && v.phone.is_empty()) {
+        // Asked to contact someone else? See whether I since did, in my chat with them.
+        if find_chat(chats, v.person, v.phone, c.jid) is .Some(i) {
+            let called = calls.get_cloned(chats[i].jid) ?? 0.0
+            if chats[i].last_ts > c.last_ts || called > c.last_ts { followed = chats[i].name.clone() }
+        }
+    }
+    .Some(Draft { entry: e.clone(), v, followed, old: [], preview: shown })
+}
+
+priv fn apply_mark(mut d: Draft, m: Mark, now: f64) {
+    if m.kind == "todo" { d.marks.todo = m.status.clone() }
+    if m.kind == "promise" { d.marks.promise = m.status.clone() }
+    if m.kind == "plan" { d.marks.plan = m.status.clone() }
+    if m.kind == "owed" { d.marks.owed = m.status.clone() }
+    if m.status == "done" && now - m.at > DONE_SHOWN { d.old.push(m.kind.clone()) }
+    if m.status == "later" {
+        if m.kind == "todo" && d.v.todo.is_empty() { d.v.todo = m.text.clone() }
+        if m.kind == "promise" && d.v.promise.is_empty() { d.v.promise = m.text.clone() }
+        if m.kind == "plan" && d.v.plan.is_empty() { d.v.plan = m.text.clone() }
+        if m.kind == "owed" && d.v.owed.is_empty() { d.v.owed = m.text.clone() }
+    }
+}
+
+priv fn undone(text: str, marks: Marks, kind: str) -> bool { !text.is_empty() && marks.of(kind).is_empty() }
+
+/// The list a chat belongs in, or none when it should not be shown.
+priv fn place(d: Draft) -> Option<str> {
+    let e = d.entry
+    if e.role == .Quiet { return .Some("quiet") }
+    if e.role == .Extra { return .Some("later") }
+    let active = undone(d.v.promise, d.marks, "promise") || undone(d.v.plan, d.marks, "plan")
+    let owed = undone(d.v.owed, d.marks, "owed")
+    if e.role == .Waiting {
+        let closed = !e.chat.reacted.is_empty() || e.called || !d.followed.is_empty() || e.resolved || d.v.state == "kapanmis"
+        if e.chat.excluded {
+            if closed { return if e.resolved { .Some("closed") } else { .None } }
+            return .Some("hidden")
+        }
+        if !closed && d.marks.of("todo").is_empty() { return .Some("open") }
+    }
+    if e.resolved { return .Some("closed") }
+    if e.role == .Group {
+        if undone(d.v.todo, d.marks, "todo") { return .Some("open") }
+    } else {
+        if active { return .Some("open") }
+        if owed { return .Some("owed") }
+    }
+    if d.marks.any_later() { .Some("later") } else { .Some("closed") }
+}
+
+priv fn tag(mut tags: Vec<Tag>, on: bool, kind: str, value: str) {
+    if on { tags.push(Tag { kind: kind.clone(), value: value.clone() }) }
+}
+
+priv fn person(move d: Draft, group: str) -> Person {
+    for kind in d.old {
+        match kind {
+            "todo" => { d.v.todo = "" }
+            "promise" => { d.v.promise = "" }
+            "plan" => { d.v.plan = "" }
+            _ => { d.v.owed = "" }
+        }
+    }
+    let e = d.entry.clone()
+    let c = e.chat.clone()
+    let tags: Vec<Tag> = []
+    let judged = e.role == .Waiting || e.role == .Mine
+    tag(mut tags, group == "open" && d.v.priority == "yuksek", "priority", "")
+    tag(mut tags, judged && !d.v.promise.is_empty(), "promise", "")
+    tag(mut tags, judged && !d.v.owed.is_empty(), "owed", "")
+    tag(mut tags, judged && !d.v.plan.is_empty(), "plan", "")
+    tag(mut tags, e.resolved, "resolved", "")
+    tag(mut tags, e.bot && e.role == .Waiting, "bot", "")
+    tag(mut tags, !d.followed.is_empty(), "followed", d.followed)
+    tag(mut tags, e.called && e.role == .Waiting, "called", "")
+    tag(mut tags, !c.reacted.is_empty() && e.role == .Waiting, "reacted", c.reacted)
+    tag(mut tags, !d.v.who.is_empty(), "asker", d.v.who)
+    tag(mut tags, c.unread > 0 && (e.role == .Waiting || e.role == .Group), "unread", "${c.unread}")
+    tag(mut tags, c.messages >= 100 && e.role == .Waiting, "frequent", "")
+    tag(mut tags, e.role == .Mine || (e.role == .Quiet && c.last_from_me), "mine_last", "")
+    tag(mut tags, e.role == .Quiet && !c.last_from_me, "theirs_last", "")
+    let level: u64 = match d.v.priority {
+        "yuksek" => 0
+        "dusuk" => 2
+        _ => 1
+    }
+    Person {
+        id: chat_id(c.jid), group: group.clone(), name: c.name.clone(), age: e.age.to_i64(), level, tags, topic: d.v.topic.clone(),
+        todo: d.v.todo.clone(), promise: d.v.promise.clone(), plan: d.v.plan.clone(), owed: d.v.owed.clone(), marks: d.marks.clone(),
+        excluded: c.excluded, resolved: e.resolved, is_group: c.kind == "grup", messages: c.messages, preview: d.preview.clone(),
+    }
+}
+
+priv fn rank(p: Person) -> (u64, u64, i64) {
+    let first: u64 = match p.group {
+        "open" => 0
+        "quiet" => 3
+        "closed" => 4
+        "hidden" => 5
+        _ => 6
+    }
+    (first, if p.group == "open" { p.level } else { 0 }, if p.group == "quiet" { 0 - p.messages } else { p.age })
+}
+
+/// Everything the page shows. Reads only.
+pub fn board(mut db: bsqlite.Database, now: f64) -> Board needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { bsqlite.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let chats = load_chats(mut db)?
+    // A name Claude read from the chat goes on the page right away for unsaved numbers.
+    let guessed = db.query("SELECT chat_jid, name FROM guessed")?
+    for r in 0..guessed.len() {
+        for c in mut chats {
+            if c.jid == cell_s(guessed, r, 0) && is_number(c.name) { c.name = "${c.name} (${cell_s(guessed, r, 1)})" }
+        }
+    }
+    let one = verdicts(mut db, false)?
+    let many = verdicts(mut db, true)?
+    let calls = answered_calls(mut db)?
+    let drafts: Vec<Draft> = []
+    for e in entries(mut db, chats, now)? {
+        if draft(mut db, e, chats, one, many, calls)? is .Some(d) { drafts.push(d.clone()) }
+    }
+    for m in load_marks(mut db)? {
+        let .Some(at) = holds(m, chats) else { continue }
+        let found = false
+        for d in mut drafts {
+            if d.entry.chat.jid == m.jid && d.entry.role != .Quiet {
+                apply_mark(mut d, m, now)
+                found = true
+            }
+        }
+        if !found && m.status == "later" {
+            let extra = Entry { chat: chats[at].clone(), role: .Extra, age: now - chats[at].last_ts }
+            if draft(mut db, extra, chats, one, many, calls)? is .Some(d) {
+                let fresh = d.clone()
+                apply_mark(mut fresh, m, now)
+                drafts.push(fresh)
+            }
+        }
+    }
+    let people: Vec<Person> = []
+    for d in drafts {
+        if place(d) is .Some(group) { people.push(person(d.clone(), group)) }
+    }
+    people.sort_by { a, b => rank(a).cmp(rank(b)) }
+    let hidden: u64 = 0
+    for c in chats { if c.excluded { hidden += 1 } }
+    let numbers = get_meta(mut db, "weekly")?
+    let newest = std.num.parse_f64(get_meta(mut db, "newest_ts")?) ?? 0.0
+    let refreshed = std.num.parse_f64(get_meta(mut db, "refreshed_at")?) ?? newest
+    Board {
+        people, weekly: std.json.decode<Vec<Week>>(numbers) ?? [], excluded: hidden,
+        newest_ts: newest.to_i64(), refreshed_at: refreshed.to_i64(),
+    }
+}

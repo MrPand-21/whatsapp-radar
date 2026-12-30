@@ -21,3 +21,9 @@ __pycache__/
 *.pyc
 .DS_Store
 .venv/
+
+# Mac uygulaması: derleme çıktıları
+/build/
+node_modules/
+web/dist/
+*.tsbuildinfo

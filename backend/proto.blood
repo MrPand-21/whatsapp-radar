@@ -1,0 +1,137 @@
+namespace radar
+
+pub struct BadProto { at: u64 }
+
+/// One protobuf field; `bytes` is set for length-delimited fields, `int` for varints.
+pub struct ProtoField { number: u64, int: Option<u64>, bytes: Option<Vec<u8>> }
+
+@derive(Copy)
+priv struct Varint { value: u64, next: u64 }
+
+priv fn varint(data: [u8], from: u64) -> Varint fails { BadProto } {
+    let value: u64 = 0
+    let shift: u64 = 0
+    let pos = from
+    while true {
+        if pos >= data.len() || shift > 56 { fail BadProto { at: pos } }
+        let b = data[pos].to_u64()
+        pos += 1
+        value |= (b & 127) << shift
+        shift += 7
+        if b < 128 { break }
+    }
+    Varint { value, next: pos }
+}
+
+pub fn proto_fields(data: [u8]) -> Vec<ProtoField> fails { BadProto } {
+    let out: Vec<ProtoField> = []
+    let pos: u64 = 0
+    while pos < data.len() {
+        let key = varint(data, pos)?
+        pos = key.next
+        let number = key.value >> 3
+        let wire = key.value & 7
+        if wire == 0 {
+            let v = varint(data, pos)?
+            pos = v.next
+            out.push(ProtoField { number, int: .Some(v.value), bytes: .None })
+        } else if wire == 2 {
+            let size = varint(data, pos)?
+            pos = size.next
+            if size.value > data.len() - pos { fail BadProto { at: pos } }
+            out.push(ProtoField { number, int: .None, bytes: .Some(data[pos..pos + size.value].to_vec()) })
+            pos += size.value
+        } else if wire == 1 {
+            pos += 8
+            out.push(ProtoField { number, int: .None, bytes: .None })
+        } else if wire == 5 {
+            pos += 4
+            out.push(ProtoField { number, int: .None, bytes: .None })
+        } else {
+            fail BadProto { at: pos }
+        }
+    }
+    out
+}
+
+priv fn bytes_at(fields: Vec<ProtoField>, number: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for f in fields {
+        if f.number == number {
+            out = match f.bytes {
+                .Some(b) => b.clone()
+                .None => []
+            }
+        }
+    }
+    out
+}
+
+priv fn int_at(fields: Vec<ProtoField>, number: u64) -> u64 {
+    let out: u64 = 0
+    for f in fields {
+        if f.number == number { out = f.int ?? 0 }
+    }
+    out
+}
+
+/// My emoji on a message, and everyone else's joined together.
+pub struct Reactions { mine: str = "", others: str = "" }
+
+priv fn read_reactions(blob: [u8]) -> Reactions fails { BadProto } {
+    let out = Reactions {}
+    for f in proto_fields(blob)? {
+        if f.number != 7 { continue }
+        let .Some(group) = f.bytes else { continue }
+        for r in proto_fields(group)? {
+            let .Some(raw) = r.bytes else { continue }
+            let parts = proto_fields(raw)?
+            if r.number == 2 {
+                let mine = std.text.from_utf8_lossy(bytes_at(parts, 2))
+                if !mine.is_empty() { out.mine = mine }
+            } else if r.number == 1 {
+                let emoji = std.text.from_utf8_lossy(bytes_at(parts, 3))
+                if emoji.is_empty() { continue }
+                if bytes_at(parts, 2).is_empty() { out.mine = emoji } else { out.others.push(emoji) }
+            }
+        }
+    }
+    out
+}
+
+/// Read from the undocumented ZRECEIPTINFO blob; anything unreadable counts as no reactions.
+pub fn reactions(blob: [u8]) -> Reactions {
+    read_reactions(blob) ?? Reactions {}
+}
+
+@derive(Copy)
+pub struct Call { connected: bool = false, seconds: u64 = 0, video: bool = false }
+
+priv fn read_call(blob: [u8]) -> Call fails { BadProto } {
+    let outer = bytes_at(proto_fields(blob)?, 87)
+    if outer.is_empty() { return Call {} }
+    let info = proto_fields(bytes_at(proto_fields(outer)?, 1))?
+    let seconds = int_at(info, 3)
+    Call { connected: seconds > 0 || int_at(info, 2) == 4, seconds, video: int_at(info, 1) != 0 }
+}
+
+/// Read from the undocumented ZMETADATA blob; anything unreadable counts as not connected.
+pub fn call_info(blob: [u8]) -> Call {
+    read_call(blob) ?? Call {}
+}
+
+pub fn call_text(from_me: bool, c: Call) -> str {
+    let kind = if c.video { "video call" } else { "voice call" }
+    if c.connected {
+        let who = if from_me { "I called" } else { "they called" }
+        let minutes = (c.seconds.to_f64() / 60.0).round_ties_even().to_u64()
+        let length = if c.seconds == 0 { "" } else { ", ${if minutes < 1 { 1 } else { minutes }} min" }
+        return "[$kind: $who, we spoke$length]"
+    }
+    if from_me { "[$kind: I called, no answer]" } else { "[missed $kind: they called, I did not answer]" }
+}
+
+test "a broken blob is no reaction and no call" {
+    assert reactions(b"\xff\xff\xff").mine == ""
+    assert !call_info(b"\xba\x05\x7f").connected
+}

@@ -1,0 +1,66 @@
+namespace radar
+
+@derive(std.Json)
+pub struct ReplyBody { id: str }
+
+/// Where a reply goes. `phone` is empty when WhatsApp gives no number, as for groups. `after` is the newest message now.
+@derive(std.Json)
+pub struct ReplyTo { phone: str, after: i64 }
+
+@derive(std.Json)
+pub struct SentBody { id: str, after: i64, text: str }
+
+/// The digits of a personal chat address, and nothing for any other address.
+priv fn phone_of(address: str) -> str {
+    let parts = address.split("@")
+    if parts.len() != 2 || parts[1] != "s.whatsapp.net" || parts[0].len() < 7 || parts[0].len() > 15 { return "" }
+    for b in std.bytes.of_str(parts[0]) { if !std.text.is_ascii_digit(b) { return "" } }
+    parts[0].clone()
+}
+
+/// The address of a chat that may be read. An excluded chat is treated as unknown.
+priv fn readable(id: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_reader()?
+    defer bsqlite.Database.close(move db)
+    let .Some(c) = find_jid(mut db, id)? else { return .None }
+    if c.excluded { return .None }
+    .Some(c.jid.clone())
+}
+
+pub fn reply_to(body: ReplyBody) -> Option<ReplyTo> needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Problem, bsqlite.Error, std.sys.IoError, std.os.Errno } {
+    let .Some(jid) = readable(body.id)? else { return .None }
+    let dir = take_snapshot()?
+    defer drop_snapshot(dir)
+    let wa = open_whatsapp(dir)?
+    defer bsqlite.Database.close(move wa)
+    let vals: Vec<bsqlite.OwnedVal> = [sql_s(jid)]
+    let phone = phone_of(jid)
+    if jid.ends_with("@lid") {
+        // Newer chats have a private address; the number stands beside it.
+        let rs = wa.query_params("SELECT ZCONTACTIDENTIFIER FROM ZWACHATSESSION WHERE ZCONTACTJID = ? AND coalesce(ZREMOVED, 0) = 0", vals.view_of())?
+        if rs.len() == 1 { phone = phone_of(cell_s(rs, 0, 0)) }
+    }
+    let newest = wa.query("SELECT coalesce(max(Z_PK), 0) FROM ZWAMESSAGE")?
+    .Some(ReplyTo { phone, after: cell_i(newest, 0, 0) })
+}
+
+/// Whether WhatsApp itself now holds this text as a message of mine in this chat.
+pub fn was_sent(body: SentBody) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Problem, bsqlite.Error, std.sys.IoError, std.os.Errno } {
+    let .Some(jid) = readable(body.id)? else { return false }
+    let dir = take_snapshot()?
+    defer drop_snapshot(dir)
+    let wa = open_whatsapp(dir)?
+    defer bsqlite.Database.close(move wa)
+    let vals: Vec<bsqlite.OwnedVal> = [sql_s(jid), .Int(body.after)]
+    let rs = wa.query_params("SELECT m.ZTEXT FROM ZWAMESSAGE m JOIN ZWACHATSESSION s ON s.Z_PK = m.ZCHATSESSION WHERE s.ZCONTACTJID = ? AND m.Z_PK > ? AND m.ZISFROMME = 1", vals.view_of())?
+    for r in 0..rs.len() { if cell_s(rs, r, 0).trim() == body.text.trim() { return true } }
+    false
+}
+
+test "only a personal address has a number" {
+    let at = "@s.whatsapp.net"
+    assert phone_of("905550001122${at}") == "905550001122"
+    for other in ["1234567@lid", "9055500-1@g.us", "90555x001122@s.whatsapp.net", "123@s.whatsapp.net", "", "905550001122"] {
+        assert phone_of(other) == ""
+    }
+}

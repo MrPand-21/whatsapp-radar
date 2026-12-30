@@ -1,0 +1,349 @@
+namespace radar
+
+const CSP: str = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; frame-ancestors 'none'; base-uri 'none'"
+
+@derive(std.Json)
+pub struct State { confirmed: bool, name: str, ai: str, lang: str, view: str, running: bool, progress: Progress, now: i64, board: Option<Board> }
+
+@derive(std.Json)
+priv struct Oops { code: str, message: str }
+
+/// What the settings screen shows. The keys themselves never leave the Keychain for the page.
+@derive(std.Json)
+priv struct Settings { ai: str, lang: str, code_found: bool, claude_key: bool, gemma_key: bool }
+
+/// An empty field stays as it is.
+@derive(std.Json)
+priv struct SettingsBody { ai: str = "", lang: str = "", view: str = "", key: str = "", forget: str = "" }
+
+@derive(std.Json)
+priv struct PickBody { off: Vec<str>, confirm: bool, name: str }
+
+@derive(std.Json)
+priv struct ResolveBody { id: str, on: bool }
+
+@derive(std.Json)
+priv struct ItemBody { id: str, kind: str, status: str, text: str }
+
+/// The secret part of the page's address, created once.
+pub fn token() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    let known = setting("server_token")?
+    if !known.is_empty() { return known }
+    let fresh = std.enc.base64_str(std.sys.Random.bytes(16)?, .UrlNoPad)
+    put_setting("server_token", fresh)?
+    fresh
+}
+
+/// A refresh holds this lock for as long as it lives, so a crashed one never looks busy.
+pub fn is_running() -> bool needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    match move std.sys.Fs.try_lock_path(data_path("refresh"))? {
+        .Some(lock) => {
+            std.sys.Fs.Lock.release(move lock)
+            false
+        }
+        .None => true
+    }
+}
+
+priv fn read_board() -> Board needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let db = open_reader()?
+    defer bsqlite.Database.close(move db)
+    board(mut db, now_s())?
+}
+
+/// A refresh that is just closing the database can turn a reader away for a moment.
+priv fn read_board_patiently() -> Board needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    for _ in 0..20 {
+        return read_board() catch {
+            bsqlite.Error.Busy => {
+                std.sys.Clock.sleep(std.time.millis(50))
+                continue
+            }
+            _ => ?
+        }
+    }
+    read_board()?
+}
+
+pub fn state() -> State needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let confirmed = is_confirmed()?
+    let running = is_running()?
+    let progress = read_progress()
+    // Starting or ending just between those two looks is not an interruption.
+    if !running && progress.phase != "idle" {
+        std.sys.Clock.sleep(std.time.millis(80))
+        running = is_running()?
+        progress = read_progress()
+    }
+    if !running && progress.phase != "idle" {
+        progress = Progress { code: "stopped", message: "The last refresh was interrupted." }
+    }
+    let ready = confirmed && std.sys.Fs.exists(db_path())?
+    let shown: Option<Board> = .None
+    if ready {
+        let b = read_board_patiently()?
+        if b.refreshed_at > 0 { shown = .Some(b) }
+    }
+    State { confirmed, name: setting("me")?, ai: ai_choice()?, lang: language()?, view: setting("view")?, running, progress, now: now_s().to_i64(), board: shown }
+}
+
+priv fn listed() -> Vec<Listed> needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Problem, bsqlite.Error, std.sys.IoError, std.os.Errno } {
+    let dir = take_snapshot()?
+    defer drop_snapshot(dir)
+    let wa = open_whatsapp(dir)?
+    defer bsqlite.Database.close(move wa)
+    check_schema(mut wa)?
+    list_chats(mut wa)?
+}
+
+priv fn pick_rows() -> Vec<PickRow> needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Problem, bsqlite.Error, std.sys.IoError, std.Malformed, std.os.Errno } {
+    let off = marked()?
+    let out: Vec<PickRow> = []
+    for c in listed()? {
+        out.push(PickRow { id: chat_id(c.jid), name: c.name.clone(), group: c.kind == "grup", messages: c.messages, last: c.last.to_i64(), archived: c.archived, off: off.contains(c.jid) })
+    }
+    out
+}
+
+/// Text stored earlier for a chat that is now excluded goes away at once, not at the next refresh.
+priv fn forget_excluded(off: std.SecureMap<str, bool>) needs { std.sys.Env, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_store()?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    for jid in off.keys_view() {
+        let vals: Vec<bsqlite.OwnedVal> = [sql_s(jid)]
+        let _ = db.exec_params("UPDATE chats SET excluded = 1 WHERE jid = ?", vals.view_of())?
+        for table in ["messages", "analysis", "group_analysis", "items", "guessed"] {
+            let _ = db.exec_params("DELETE FROM $table WHERE chat_jid = ?", vals.view_of())?
+        }
+    }
+    let _ = db.exec("COMMIT")?
+}
+
+priv fn save_pick(body: PickBody) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Problem, bsqlite.Error, std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    let chats = listed()?
+    let wanted: std.SecureMap<str, bool> = std.SecureMap.new()?
+    for id in body.off { wanted.insert(id.clone(), true) }
+    let off: std.SecureMap<str, bool> = std.SecureMap.new()?
+    for c in chats { if wanted.contains(chat_id(c.jid)) { off.insert(c.jid.clone(), true) } }
+    // A chat WhatsApp no longer lists stays excluded in case it comes back.
+    let gone: Vec<Listed> = []
+    for jid in marked()?.keys_view() {
+        let here = false
+        for c in chats { if c.jid == jid { here = true } }
+        if !here {
+            off.insert(jid.clone(), true)
+            gone.push(Listed { jid: jid.clone(), name: "(not in the list now)", kind: if jid.ends_with("@g.us") { "grup" } else { "birebir" }, archived: false, messages: 0, last: 0.0 })
+        }
+    }
+    chats.append_move(move gone)
+    write_chat_list(chats, off)?
+    if std.sys.Fs.exists(db_path())? { forget_excluded(off)? }
+    if body.confirm {
+        let now = now_s()
+        let when = date_text(now.to_i64() + offset_at(now), true)
+        put_setting("exclusions_confirmed_at", when)?
+        put_setting("claude_agreed_at", when)?
+        put_setting("me", body.name.trim())?
+    }
+}
+
+pub fn find_jid(mut db: bsqlite.Database, id: str) -> Option<Chat> needs { std.sys.Fs } fails { bsqlite.Error } {
+    for c in load_chats(mut db)? { if chat_id(c.jid) == id { return .Some(c.clone()) } }
+    .None
+}
+
+priv fn set_resolved(body: ResolveBody) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_store()?
+    defer bsqlite.Database.close(move db)
+    let .Some(c) = find_jid(mut db, body.id)? else { return false }
+    let key: Vec<bsqlite.OwnedVal> = [sql_s(c.jid)]
+    if body.on {
+        let vals: Vec<bsqlite.OwnedVal> = [sql_s(c.jid), .Real(c.last_ts), .Real(now_s())]
+        let _ = db.exec_params("INSERT OR REPLACE INTO resolved VALUES (?,?,?)", vals.view_of())?
+    } else {
+        let _ = db.exec_params("DELETE FROM resolved WHERE chat_jid = ?", key.view_of())?
+    }
+    let _ = db.exec_params("DELETE FROM items WHERE chat_jid = ?", key.view_of())?
+    true
+}
+
+priv fn set_item(body: ItemBody) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let kinds: Vec<str> = ["todo", "promise", "plan", "owed"]
+    let statuses: Vec<str> = ["done", "later", ""]
+    if !kinds.contains(body.kind) || !statuses.contains(body.status) { return false }
+    let db = open_store()?
+    defer bsqlite.Database.close(move db)
+    let .Some(c) = find_jid(mut db, body.id)? else { return false }
+    if c.excluded { return false }
+    if body.status.is_empty() {
+        let vals: Vec<bsqlite.OwnedVal> = [sql_s(c.jid), sql_s(body.kind)]
+        let _ = db.exec_params("DELETE FROM items WHERE chat_jid = ? AND kind = ?", vals.view_of())?
+    } else {
+        let vals: Vec<bsqlite.OwnedVal> = [sql_s(c.jid), sql_s(body.kind), sql_s(body.status), sql_s(clip(body.text, 300)), .Real(c.last_ts), .Real(now_s())]
+        let _ = db.exec_params("INSERT OR REPLACE INTO items VALUES (?,?,?,?,?,?)", vals.view_of())?
+    }
+    true
+}
+
+priv fn settings() -> Settings needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    Settings { ai: ai_choice()?, lang: language()?, code_found: claude_path() is .Some(_), claude_key: read_key("claude") is .Some(_), gemma_key: read_key("gemma") is .Some(_) }
+}
+
+/// Summaries are kept in the language they were written in, so another language means asking again.
+priv fn forget_answers() needs { std.sys.Env, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_store()?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("DELETE FROM analysis")?
+    let _ = db.exec("DELETE FROM group_analysis")?
+}
+
+/// One harmless question, so a wrong key is noticed here and not at the next refresh.
+priv fn try_key(ai: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError, std.Malformed, std.json.Bad } {
+    for a in ask_all(engine()?, [Question { jid: "", last_id: 0, group: false, prompt: "This is a connection test. Answer with {\"ok\": true}" }]) {
+        if a.reply is .Err(p) {
+            if p.code == "bad_key" { forget_key(ai)? }
+            fail p.clone()
+        }
+    }
+}
+
+priv fn save_settings(body: SettingsBody) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Problem, bsqlite.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    if body.forget == "claude" || body.forget == "gemma" { forget_key(body.forget)? }
+    if body.view == "all" || body.view == "focus" { put_setting("view", body.view)? }
+    if (body.lang == "en" || body.lang == "tr") && body.lang != language()? {
+        put_setting("lang", body.lang)?
+        if std.sys.Fs.exists(db_path())? { forget_answers()? }
+    }
+    if body.ai == "claude_code" { put_setting("ai", body.ai)? }
+    if body.ai == "claude" || body.ai == "gemma" {
+        if !body.key.is_empty() { save_key(body.ai, body.key)? }
+        if read_key(body.ai) is .None { fail Problem { code: "no_key", message: "There is no key for this service yet." } }
+        let before = ai_choice()?
+        put_setting("ai", body.ai)?
+        if !body.key.is_empty() {
+            try_key(body.ai) catch {
+                Problem { code, message } => {
+                    if code == "bad_key" { put_setting("ai", before)? }
+                    fail Problem { code, message }
+                }
+                _ => ?
+            }
+        }
+    }
+}
+
+/// Starts `radar refresh` on its own and does not wait for it.
+priv fn start_refresh() needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if is_running()? { return }
+    // The shell leaves at once and launchd inherits the refresh, so nothing is left for us to reap.
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "\"$$0\" refresh </dev/null >/dev/null 2>&1 &")
+    std.sys.arg(mut cmd, std.sys.Process.self_path()?)
+    let _ = std.sys.Process.run_status(cmd)?
+}
+
+/// Lets a refresh finish reading, so that its copy of WhatsApp's database is deleted, then stops it.
+pub fn stop_refresh() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    for _ in 0..150 {
+        if !(is_running() ?? false) { return }
+        let p = read_progress()
+        if p.phase == "asking" && p.pid > 0 {
+            std.sys.Process.kill(p.pid, 15) catch { std.os.Errno { .. } => () }
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+priv fn sealed(move r: http.Response) -> http.Response {
+    r.with_header("Cache-Control", "no-store").with_header("X-Content-Type-Options", "nosniff").with_header("Referrer-Policy", "no-referrer")
+}
+
+priv fn oops(status: u16, code: str, message: str) -> http.Response {
+    http.Response.json(status, Oops { code: code.clone(), message: message.clone() })
+}
+
+priv fn file(web: str, name: str, kind: str) -> http.Response needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(std.path.join(web, name)) catch { std.sys.IoError { .. } => return http.Response.empty(404) }
+    http.Response.bytes(200, move bytes).with_content_type(kind)
+}
+
+priv fn asset(web: str, name: str) -> http.Response needs { std.sys.Fs } {
+    for b in std.bytes.of_str(name) {
+        let ok = std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == '.' || b == '-' || b == '_'
+        if !ok { return http.Response.empty(404) }
+    }
+    if name.contains("..") { return http.Response.empty(404) }
+    file(web, "assets/$name", std.mime.from_path(name) ?? "application/octet-stream")
+}
+
+priv fn done(ok: bool) -> http.Response { if ok { http.Response.json(200, true) } else { http.Response.empty(404) } }
+
+priv fn act(mut req: http.Request) -> http.Response needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Problem, bsqlite.Error, std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno, http.Answered } {
+    match req.route_id() {
+        4 => http.Response.json(200, state()?)
+        5 => http.Response.json(200, pick_rows()?)
+        6 => {
+            save_pick(req.json<PickBody>()?)?
+            done(true)
+        }
+        7 => done(set_resolved(req.json<ResolveBody>()?)?)
+        8 => done(set_item(req.json<ItemBody>()?)?)
+        9 => {
+            if !is_confirmed()? { return oops(409, "unconfirmed", "Choose the chats that are never read first.") }
+            start_refresh()?
+            done(true)
+        }
+        10 => http.Response.json(200, settings()?)
+        11 => {
+            save_settings(req.json<SettingsBody>()?)?
+            done(true)
+        }
+        12 => match reply_to(req.json<ReplyBody>()?)? {
+            .Some(to) => http.Response.json(200, to)
+            .None => http.Response.empty(404)
+        }
+        13 => http.Response.json(200, was_sent(req.json<SentBody>()?)?)
+        _ => http.Response.empty(404)
+    }
+}
+
+pub layer Page(move secret: str, move host: str, move web: str): http.App needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/{token}/", 1)?
+        b.add(.Get, "/{token}/ping", 2)?
+        b.add(.Get, "/{token}/assets/{file}", 3)?
+        b.add(.Get, "/{token}/api/state", 4)?
+        b.add(.Get, "/{token}/api/chats", 5)?
+        b.add(.Post, "/{token}/api/chats", 6)?
+        b.add(.Post, "/{token}/api/resolve", 7)?
+        b.add(.Post, "/{token}/api/item", 8)?
+        b.add(.Post, "/{token}/api/refresh", 9)?
+        b.add(.Get, "/{token}/api/settings", 10)?
+        b.add(.Post, "/{token}/api/settings", 11)?
+        b.add(.Post, "/{token}/api/reply", 12)?
+        b.add(.Post, "/{token}/api/sent", 13)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let given = req.param(0) ?? ""
+        let known = std.crypto.ct_eq(std.bytes.of_str(given), std.bytes.of_str(secret)) && (req.header("Host") ?? "") == host
+        let post = req.method() is .Post
+        // The custom header keeps other web pages from posting here.
+        if !known || (post && (req.header("X-Radar") ?? "") != "1") { return http.Response.empty(404) }
+        let r = match req.route_id() {
+            1 => file(web, "index.html", "text/html; charset=utf-8").with_header("Content-Security-Policy", CSP)
+            2 => http.Response.ok("ok")
+            3 => asset(web, req.param(1) ?? "")
+            _ => act(mut req) catch {
+                Problem { code, message } => oops(500, code, message)
+                bsqlite.Error.Busy => oops(503, "busy", "Busy for a moment.")
+                http.Answered { .. } => http.Response.empty(400)
+                _ => oops(500, "storage", "The radar's own data could not be read.")
+            }
+        }
+        sealed(move r)
+    }
+}

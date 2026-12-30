@@ -1,0 +1,76 @@
+namespace radar
+
+const APPLE_EPOCH: f64 = 978307200.0
+pub const KEEP_MESSAGES: u64 = 40
+pub const CALL_TYPE: i64 = 59
+
+const SCHEMA: [str; 9] = [
+    "CREATE TABLE IF NOT EXISTS chats (jid TEXT PRIMARY KEY, name TEXT, kind TEXT, archived INT, excluded INT, unread INT, messages INT, mine INT, last_ts REAL, last_from_me INT, last_my_reaction TEXT)",
+    "CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, chat_jid TEXT, ts REAL, from_me INT, sender TEXT, type INT, text TEXT, my_reaction TEXT DEFAULT '', reactions TEXT DEFAULT '')",
+    "CREATE INDEX IF NOT EXISTS messages_chat_ts ON messages (chat_jid, ts)",
+    "CREATE TABLE IF NOT EXISTS calls (id INTEGER PRIMARY KEY, chat_jid TEXT, ts REAL, from_me INT, connected INT, seconds INT)",
+    "CREATE TABLE IF NOT EXISTS resolved (chat_jid TEXT PRIMARY KEY, last_ts REAL, at REAL)",
+    "CREATE TABLE IF NOT EXISTS items (chat_jid TEXT, kind TEXT, status TEXT, text TEXT, last_ts REAL, at REAL, PRIMARY KEY (chat_jid, kind))",
+    "CREATE TABLE IF NOT EXISTS guessed (chat_jid TEXT PRIMARY KEY, name TEXT)",
+    "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)",
+    "CREATE TABLE IF NOT EXISTS analysis (chat_jid TEXT PRIMARY KEY, last_id INT, state TEXT, topic TEXT, todo TEXT, priority TEXT, person TEXT, phone TEXT, promise TEXT, plan TEXT, owed TEXT)",
+]
+
+const GROUP_SCHEMA: str = "CREATE TABLE IF NOT EXISTS group_analysis (chat_jid TEXT PRIMARY KEY, last_id INT, asked INT, who TEXT, what TEXT, topic TEXT)"
+
+pub fn cell_s(rs: bsqlite.RowSet, r: u64, c: u64) -> str {
+    match rs.cell(r, c) {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+}
+
+pub fn cell_i(rs: bsqlite.RowSet, r: u64, c: u64) -> i64 {
+    match rs.cell(r, c) {
+        .Some(v) => v.as_i64() ?? 0
+        .None => 0
+    }
+}
+
+pub fn cell_f(rs: bsqlite.RowSet, r: u64, c: u64) -> f64 {
+    match rs.cell(r, c) {
+        .Some(v) => v.as_f64() ?? (v.as_i64() ?? 0).to_f64()
+        .None => 0.0
+    }
+}
+
+pub fn cell_b(rs: bsqlite.RowSet, r: u64, c: u64) -> Vec<u8> {
+    let .Some(v) = rs.cell(r, c) else { return [] }
+    let .Some(b) = v.as_blob() else { return [] }
+    b.to_vec()
+}
+
+pub fn sql_s(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+
+pub fn db_path() -> str needs { std.sys.Env } { data_path("radar.db") }
+
+/// Our own database, for writing. Hold it briefly: it locks readers out while a transaction runs.
+pub fn open_store() -> bsqlite.Database needs { std.sys.Env, std.sys.Fs } fails { bsqlite.Error } {
+    let db: bsqlite.Database = bsqlite.Database.open_rw(db_path())?
+    errdefer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(10_000))
+    for q in SCHEMA { let _ = db.exec(q)? }
+    let _ = db.exec(GROUP_SCHEMA)?
+    db
+}
+
+pub fn open_reader() -> bsqlite.Database needs { std.sys.Env, std.sys.Fs } fails { bsqlite.Error } {
+    let db: bsqlite.Database = bsqlite.Database.open(db_path())?
+    db.set_busy_timeout(std.time.millis(3_000))
+    db
+}
+
+pub fn put_meta(mut db: bsqlite.Database, key: str, value: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let vals: Vec<bsqlite.OwnedVal> = [sql_s(key), sql_s(value)]
+    let _ = db.exec_params("INSERT OR REPLACE INTO meta VALUES (?,?)", vals.view_of())?
+}
+
+pub fn get_meta(mut db: bsqlite.Database, key: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let vals: Vec<bsqlite.OwnedVal> = [sql_s(key)]
+    cell_s(db.query_params("SELECT value FROM meta WHERE key = ?", vals.view_of())?, 0, 0)
+}

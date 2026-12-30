@@ -1,0 +1,156 @@
+namespace radar
+
+/// The first `n` characters of `s`.
+pub fn clip(s: str, n: u64) -> str {
+    let out = ""
+    let k: u64 = 0
+    for c in s.chars() {
+        if k >= n { break }
+        std.text.push_char(mut out, c)
+        k += 1
+    }
+    out
+}
+
+pub fn squash(s: str) -> str {
+    let out = ""
+    let gap = false
+    for c in s.chars() {
+        if std.text.is_whitespace(c) {
+            gap = !out.is_empty()
+        } else {
+            if gap { out.push(" ") }
+            gap = false
+            std.text.push_char(mut out, c)
+        }
+    }
+    out
+}
+
+pub fn shorten(s: str, limit: u64) -> str {
+    let flat = squash(s)
+    if std.text.char_count(flat) <= limit { return flat }
+    let cut = clip(flat, limit - 1).trim_end()
+    "$cut…"
+}
+
+pub fn digits(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let u: u32 = c
+        if u >= 48 && u <= 57 { std.text.push_char(mut out, c) }
+    }
+    out
+}
+
+/// A chat shown by its phone number: someone not saved in the contacts.
+pub fn is_number(name: str) -> bool {
+    if digits(name).len() < 7 { return false }
+    for c in name.chars() {
+        if std.text.is_alphabetic(c) { return false }
+    }
+    true
+}
+
+/// The plain letter for an accented Latin one, or "" for a combining mark.
+priv fn plain(u: u32) -> Option<str> {
+    if u >= 0x300 && u <= 0x36F { return .Some("") }
+    if u >= 0xE0 && u <= 0xE5 { return .Some("a") }
+    if u >= 0xE8 && u <= 0xEB { return .Some("e") }
+    if u >= 0xEC && u <= 0xEF { return .Some("i") }
+    if u >= 0xF2 && u <= 0xF6 { return .Some("o") }
+    if u >= 0xF9 && u <= 0xFC { return .Some("u") }
+    if u >= 0x100 && u <= 0x105 { return .Some("a") }
+    if u >= 0x106 && u <= 0x10D { return .Some("c") }
+    if u >= 0x112 && u <= 0x11B { return .Some("e") }
+    if u >= 0x11C && u <= 0x123 { return .Some("g") }
+    if u >= 0x128 && u <= 0x131 { return .Some("i") }
+    if u >= 0x143 && u <= 0x148 { return .Some("n") }
+    if u >= 0x14C && u <= 0x151 { return .Some("o") }
+    if u >= 0x154 && u <= 0x159 { return .Some("r") }
+    if u >= 0x15A && u <= 0x161 { return .Some("s") }
+    if u >= 0x162 && u <= 0x165 { return .Some("t") }
+    if u >= 0x168 && u <= 0x173 { return .Some("u") }
+    if u >= 0x179 && u <= 0x17E { return .Some("z") }
+    if u == 0xE7 { return .Some("c") }
+    if u == 0xF1 { return .Some("n") }
+    if u == 0xFD || u == 0xFF { return .Some("y") }
+    .None
+}
+
+/// Lower-case words of a name, two letters or longer, without accents, emoji or punctuation.
+pub fn tokens(name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for raw in name.chars() {
+        let c = std.text.lower_char(raw)
+        let u: u32 = c
+        let piece = if (u >= 48 && u <= 57) || (u >= 97 && u <= 122) {
+            let one = ""
+            std.text.push_char(mut one, c)
+            Option.Some(one)
+        } else { plain(u) }
+        match piece {
+            .Some(p) => { word.push(p) }
+            .None => {
+                if word.len() > 1 && !out.contains(word) { out.push(word.clone()) }
+                word = ""
+            }
+        }
+    }
+    if word.len() > 1 && !out.contains(word) { out.push(word.clone()) }
+    out
+}
+
+/// One name's words are all in the other's and at least two match. A bare first name matches nobody.
+pub fn same_person(wanted: str, chat_name: str) -> bool {
+    let a = tokens(wanted)
+    let b = tokens(chat_name)
+    let common: u64 = 0
+    for w in a {
+        if b.contains(w) { common += 1 }
+    }
+    common >= 2 && (common == a.len() || common == b.len())
+}
+
+priv fn two(mut out: str, n: u64) {
+    if n < 10 { out.push("0") }
+    std.text.push_u64(mut out, n)
+}
+
+/// `dd.mm.yyyy`, plus ` hh:mm` when `clock`, for a local time in seconds.
+pub fn date_text(local: i64, clock: bool) -> str {
+    let d = std.time.at_offset(std.time.Timestamp { ns: local * 1_000_000_000 }, 0)
+    let out = ""
+    two(mut out, d.date.day.to_u64())
+    out.push(".")
+    two(mut out, d.date.month.to_u64())
+    out.push(".")
+    std.text.push_i64(mut out, d.date.year.to_i64())
+    if clock {
+        out.push(" ")
+        two(mut out, d.time.hour.to_u64())
+        out.push(":")
+        two(mut out, d.time.minute.to_u64())
+    }
+    out
+}
+
+pub fn offset_at(ts: f64) -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.zone_offset(std.time.Timestamp { ns: ts.to_i64() * 1_000_000_000 }) ?? 0
+}
+
+pub fn now_s() -> f64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0
+}
+
+test "names match on two words, not one" {
+    assert same_person("Ali Kemal Demirci", "Ali Demirci")
+    assert same_person("Işıl ÇAĞ", "ışıl çağ 🚀")
+    assert !same_person("Ali", "Ali Demirci")
+}
+
+test "numbers are told apart from names" {
+    assert is_number("‪+90 555 000 11 22‬")
+    assert !is_number("Room 5550001122")
+}

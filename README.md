@@ -87,6 +87,36 @@ python3 -m radar install
 
 After that, `python3 -m radar open` opens the board.
 
+## Mac app (optional)
+
+`macapp/`, `backend/` and `web/` build the same board as a Mac app with its own window. It uses the
+same settings and never-read list as the Python version, which works as before without it.
+
+![The Mac app, with made-up data](assets/mac-app-screenshot.png)
+
+- **Three models to choose from:** Gemma on Bedrock, the Claude API, or a signed-in Claude Code.
+- **English or Turkish,** for the interface and the summaries.
+- **Everything in one pane,** one person at a time, or twelve weeks in charts. Behind them is a radar
+  of your chats: the longer since the last message, the further away.
+- **Replies.** Unlike the Python version, the app can hand a reply to your own WhatsApp app. It fills
+  in the text and you press Return there, or, if you give it Accessibility permission, it presses Send.
+  For groups it copies the text and opens WhatsApp.
+- Gmail and Calendar are only in the Python version.
+
+Building needs the Xcode command line tools, [Bun](https://bun.sh) and
+[Blood](https://github.com/anomalyco/blood) 0.0.28, which is still pre-alpha.
+
+```bash
+macapp/build.sh
+```
+
+This puts `WhatsApp Radar.app` in `~/Applications`. Its checks compare it with the Python version on
+a fake database:
+
+```bash
+python3 backend/tests/parity.py build/radar
+```
+
 ## Gmail and Calendar (optional)
 
 The radar can read the mail you sent and your calendar events to notice things you already handled.
